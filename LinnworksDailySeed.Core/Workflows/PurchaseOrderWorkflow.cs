@@ -33,6 +33,14 @@ public sealed class PurchaseOrderWorkflow
             : run.ReferencePrefix;
         var rotation = _runLogStore.LoadRotation();
 
+        // Walk suppliers and SKUs in GUID order rather than name/SKU order, so consecutive POs land on
+        // unrelated suppliers and items instead of alphabetical neighbours (100238, 100239, ...).
+        var picker = new PurchasePicker(
+            catalog.Suppliers.OrderBy(s => s.pkSupplierID).ToList(),
+            catalog.Items.OrderBy(i => i.StockItemId).ToList(),
+            run.PurchaseOrders.Where(p => p.SupplierId.HasValue).Select(p => p.SupplierId!.Value),
+            run.PurchaseOrders.SelectMany(p => p.StockItemIds));
+
         foreach (var spec in DailyScenarioPlan.PurchaseOrders)
         {
             for (var i = 1; i <= spec.Count; i++)
@@ -60,7 +68,7 @@ public sealed class PurchaseOrderWorkflow
 
                 try
                 {
-                    await CreateOneAsync(catalog, spec, existing, i, rotation, cancellationToken)
+                    await CreateOneAsync(runDate, catalog, spec, existing, i, rotation, picker, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex)
@@ -78,45 +86,59 @@ public sealed class PurchaseOrderWorkflow
     }
 
     private async Task CreateOneAsync(
+        DateOnly runDate,
         ResolvedCatalog catalog,
         PurchaseScenarioSpec spec,
         PurchaseOrderRunItem existing,
         int slot,
         RotationState rotation,
+        PurchasePicker picker,
         CancellationToken cancellationToken)
     {
         var supplierIndex = rotation.SupplierIndex;
         var itemIndex = rotation.PurchaseItemIndex;
-        var supplier = NextSupplier(catalog.Suppliers, ref supplierIndex);
-        var currency = catalog.RateFor(supplier.Currency, supplierIndex);
+        Supplier supplier;
+        CurrencyConversionRate currency;
         if (spec.ForeignCurrency)
         {
             var fx = catalog.NonBaseCurrency(slot)
                 ?? throw new InvalidOperationException(
                     "PO-FX needs a non-base currency in Linnworks (a conversion rate other than 1).");
             currency = fx;
-            var fxSupplier = catalog.Suppliers.FirstOrDefault(s =>
-                string.Equals(s.Currency, fx.Currency, StringComparison.OrdinalIgnoreCase));
-            if (fxSupplier is not null)
-            {
-                supplier = fxSupplier;
-            }
+            // Rotate across every supplier that trades in the FX currency, not always the first one.
+            supplier = picker.NextSupplier(ref supplierIndex, s =>
+                           string.Equals(s.Currency, fx.Currency, StringComparison.OrdinalIgnoreCase))
+                       ?? picker.NextSupplier(ref supplierIndex)!;
+        }
+        else
+        {
+            supplier = picker.NextSupplier(ref supplierIndex)!;
+            currency = catalog.RateFor(supplier.Currency, supplierIndex);
         }
 
-        var lines = TakeItems(catalog.Items, ref itemIndex, spec.LineCount);
+        var lines = picker.TakeItems(ref itemIndex, spec.LineCount);
         rotation.SupplierIndex = supplierIndex;
         rotation.PurchaseItemIndex = itemIndex;
+        existing.SupplierId = supplier.pkSupplierID;
+        existing.SupplierName = supplier.SupplierName;
+        existing.StockItemIds = lines.Select(l => l.StockItemId).ToList();
+        existing.Skus = lines.Select(l => l.ItemNumber ?? "").ToList();
+        // Linnworks does not generate a PO number for API-created purchase orders, so the seeder
+        // supplies a short, alphanumeric one (PO + yyMMdd + 2-digit sequence, e.g. PO26120101).
+        // Accounting connectors reject long references, so keep it well under ~20 characters.
+        existing.PurchaseOrderNumber = NextPurchaseOrderNumber(runDate, rotation);
         var postage = spec.Postage ? 15d : 0d;
         var shippingTax = spec.Postage ? 20d : 0d;
         _logger.LogInformation(
-            "Creating {Scenario} {Reference} supplier={Supplier} skus={Skus} currency={Currency} qty={Qty}",
+            "Creating {Scenario} ({Key}) supplier={Supplier} skus={Skus} currency={Currency} qty={Qty}",
             spec.ScenarioId,
             existing.Reference,
             supplier.SupplierName,
-            string.Join(",", lines.Select(l => l.ItemNumber)),
+            string.Join(",", existing.Skus),
             currency.Currency,
             spec.Quantity);
 
+        // The AUTO-... reference stays in the run log only, as the resume key; it is never sent to Linnworks.
         var purchaseId = await _client.CreatePurchaseOrderInitialAsync(
             new CreatePurchaseOrderInitialParameter
             {
@@ -124,15 +146,33 @@ public sealed class PurchaseOrderWorkflow
                 fkLocationId = catalog.Location.StockLocationId,
                 DateOfPurchase = DateTime.UtcNow.Date,
                 QuotedDeliveryDate = DateTime.UtcNow.Date.AddDays(1),
-                ExternalInvoiceNumber = existing.Reference,
+                ExternalInvoiceNumber = existing.PurchaseOrderNumber,
                 PostagePaid = postage,
                 Currency = currency.Currency,
                 ShippingTaxRate = shippingTax,
                 ConversionRate = currency.ConversionRate,
-                SupplierReferenceNumber = existing.Reference
+                SupplierReferenceNumber = ""
             },
             cancellationToken).ConfigureAwait(false);
         existing.PurchaseId = purchaseId;
+
+        // Read the header back and fail the PO if Linnworks did not keep the number we sent.
+        var header = (await _client.GetPurchaseOrderAsync(purchaseId, cancellationToken).ConfigureAwait(false))
+            .PurchaseOrderHeader;
+        var savedNumber = header?.ExternalInvoiceNumber?.Trim();
+        if (!string.Equals(savedNumber, existing.PurchaseOrderNumber, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Purchase order {purchaseId} was saved with PO number '{savedNumber}' instead of '{existing.PurchaseOrderNumber}'.");
+        }
+
+        _logger.LogInformation(
+            "Created PO {PoNumber} ({Key}, {PurchaseId})",
+            existing.PurchaseOrderNumber,
+            existing.Reference,
+            purchaseId);
+
+        var poLabel = existing.PurchaseOrderNumber;
 
         var added = new List<PurchaseOrderItem>();
         foreach (var stockItem in lines)
@@ -169,7 +209,7 @@ public sealed class PurchaseOrderWorkflow
 
         if (spec.AdditionalCost)
         {
-            await AddLandedCostAsync(purchaseId, existing.Reference, currency, cancellationToken)
+            await AddLandedCostAsync(purchaseId, poLabel, poLabel, currency, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -201,7 +241,7 @@ public sealed class PurchaseOrderWorkflow
             if (!string.Equals(status, "PARTIAL", StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException(
-                    $"Partial delivery of {existing.Reference} left the purchase order '{status ?? "unknown"}' instead of PARTIAL.");
+                    $"Partial delivery of PO {poLabel} ({existing.Reference}) left the purchase order '{status ?? "unknown"}' instead of PARTIAL.");
             }
 
             foreach (var stockItem in lines)
@@ -213,7 +253,7 @@ public sealed class PurchaseOrderWorkflow
         }
         else
         {
-            await DeliverAllAsync(purchaseId, added, spec.Quantity, existing.Reference, cancellationToken)
+            await DeliverAllAsync(purchaseId, added, spec.Quantity, poLabel, cancellationToken)
                 .ConfigureAwait(false);
             foreach (var stockItem in lines)
             {
@@ -225,10 +265,12 @@ public sealed class PurchaseOrderWorkflow
 
         existing.Error = null;
         _logger.LogInformation(
-            "Finished {Scenario} {Reference} ({PurchaseId}) status={Status}",
+            "Finished {Scenario} PO {PoNumber} ({Key}, {PurchaseId}) supplier={Supplier} status={Status}",
             spec.ScenarioId,
+            poLabel,
             existing.Reference,
             purchaseId,
+            supplier.SupplierName,
             existing.Status);
     }
 
@@ -286,6 +328,7 @@ public sealed class PurchaseOrderWorkflow
     private async Task AddLandedCostAsync(
         Guid purchaseId,
         string reference,
+        string poLabel,
         CurrencyConversionRate currency,
         CancellationToken cancellationToken)
     {
@@ -294,10 +337,10 @@ public sealed class PurchaseOrderWorkflow
             ?? throw new InvalidOperationException(
                 "PO-ADDITIONAL-COST needs at least one additional cost type in Linnworks. Configure one under Purchase Orders settings.");
         _logger.LogInformation(
-            "Adding additional cost type {TypeId} {TypeName} on {Reference}",
+            "Adding additional cost type {TypeId} {TypeName} on PO {PoNumber}",
             costType.AdditionalCostTypeId,
             costType.TypeName,
-            reference);
+            poLabel);
         await _client.ModifyPurchaseOrderAdditionalCostAsync(
             purchaseId,
             [
@@ -317,50 +360,116 @@ public sealed class PurchaseOrderWorkflow
             cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Short PO number: "PO" + yyMMdd + 2-digit daily sequence (PO26120101, PO26120102, ...).
+    /// The sequence is persisted in rotation.json and keeps counting within the same day, so a
+    /// --force re-run or a retry after a failure never reuses a number already sent to Linnworks.
+    /// </summary>
+    private static string NextPurchaseOrderNumber(DateOnly runDate, RotationState rotation)
+    {
+        var day = runDate.ToString("yyyy-MM-dd");
+        if (!string.Equals(rotation.PurchaseOrderSequenceDate, day, StringComparison.Ordinal))
+        {
+            rotation.PurchaseOrderSequenceDate = day;
+            rotation.PurchaseOrderSequence = 0;
+        }
+
+        rotation.PurchaseOrderSequence++;
+        return $"PO{runDate:yyMMdd}{rotation.PurchaseOrderSequence:00}";
+    }
+
     private static bool IsComplete(PurchaseOrderRunItem item)
         => item.PurchaseId.HasValue
            && (item.Status.Equals("Delivered", StringComparison.OrdinalIgnoreCase)
                || item.Status.Equals("Partial", StringComparison.OrdinalIgnoreCase)
                || item.Status.Equals("PARTIAL", StringComparison.OrdinalIgnoreCase));
 
-    private static Supplier NextSupplier(IReadOnlyList<Supplier> suppliers, ref int index)
+    /// <summary>
+    /// Chooses suppliers and SKUs for the day's purchase orders. Cursors come from <see cref="RotationState"/>
+    /// so successive days keep moving through the account, and anything already used by a PO in the
+    /// current run is skipped while unused candidates remain, so no two POs in a day share a supplier
+    /// or a SKU unless the account runs out of them.
+    /// </summary>
+    private sealed class PurchasePicker
     {
-        if (suppliers.Count == 0)
-        {
-            throw new InvalidOperationException("No supplier is available for a purchase order.");
-        }
+        private readonly IReadOnlyList<Supplier> _suppliers;
+        private readonly IReadOnlyList<StockItem> _items;
+        private readonly HashSet<Guid> _usedSuppliers;
+        private readonly HashSet<Guid> _usedItems;
 
-        var supplier = suppliers[index % suppliers.Count];
-        index++;
-        return supplier;
-    }
-
-    private static List<StockItem> TakeItems(IReadOnlyList<StockItem> items, ref int index, int count)
-    {
-        if (items.Count < count)
+        public PurchasePicker(
+            IReadOnlyList<Supplier> suppliers,
+            IReadOnlyList<StockItem> items,
+            IEnumerable<Guid> usedSuppliers,
+            IEnumerable<Guid> usedItems)
         {
-            throw new InvalidOperationException(
-                $"This purchase order needs {count} distinct SKUs. The location has {items.Count}.");
-        }
-
-        var picked = new List<StockItem>();
-        var seen = new HashSet<Guid>();
-        for (var attempt = 0; attempt < items.Count && picked.Count < count; attempt++)
-        {
-            var item = items[index % items.Count];
-            index++;
-            if (seen.Add(item.StockItemId))
+            if (suppliers.Count == 0)
             {
-                picked.Add(item);
+                throw new InvalidOperationException("No supplier is available for a purchase order.");
             }
+
+            _suppliers = suppliers;
+            _items = items;
+            _usedSuppliers = usedSuppliers.ToHashSet();
+            _usedItems = usedItems.ToHashSet();
         }
 
-        if (picked.Count < count)
+        /// <summary>Returns null only when a filter is given and no supplier matches it.</summary>
+        public Supplier? NextSupplier(ref int cursor, Func<Supplier, bool>? filter = null)
         {
-            throw new InvalidOperationException(
-                $"This purchase order needs {count} distinct SKUs. Could only pick {picked.Count}.");
+            var candidates = filter is null ? _suppliers : _suppliers.Where(filter).ToList();
+            if (candidates.Count == 0)
+            {
+                return null;
+            }
+
+            var start = Math.Abs(cursor % candidates.Count);
+            var chosen = candidates[start];
+            for (var offset = 0; offset < candidates.Count; offset++)
+            {
+                var candidate = candidates[(start + offset) % candidates.Count];
+                if (!_usedSuppliers.Contains(candidate.pkSupplierID))
+                {
+                    chosen = candidate;
+                    cursor += offset;
+                    break;
+                }
+            }
+
+            cursor++;
+            _usedSuppliers.Add(chosen.pkSupplierID);
+            return chosen;
         }
 
-        return picked;
+        public List<StockItem> TakeItems(ref int cursor, int count)
+        {
+            if (_items.Count < count)
+            {
+                throw new InvalidOperationException(
+                    $"This purchase order needs {count} distinct SKUs. The location has {_items.Count}.");
+            }
+
+            var start = Math.Abs(cursor % _items.Count);
+            var ordered = Enumerable.Range(0, _items.Count)
+                .Select(offset => _items[(start + offset) % _items.Count])
+                .ToList();
+
+            // Prefer SKUs not yet used today; fall back to reuse only when the account has too few.
+            var picked = ordered.Where(i => !_usedItems.Contains(i.StockItemId)).Take(count).ToList();
+            if (picked.Count < count)
+            {
+                picked.AddRange(ordered
+                    .Where(i => picked.All(p => p.StockItemId != i.StockItemId))
+                    .Take(count - picked.Count));
+            }
+
+            cursor += ordered.IndexOf(picked[^1]) + 1;
+            foreach (var item in picked)
+            {
+                _usedItems.Add(item.StockItemId);
+            }
+
+            return picked;
+        }
     }
 }

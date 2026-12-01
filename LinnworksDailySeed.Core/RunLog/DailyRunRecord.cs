@@ -25,8 +25,15 @@ public sealed class PurchaseOrderRunItem
 {
     public string ScenarioId { get; set; } = "";
     public string AlsoCovers { get; set; } = "";
+    /// <summary>Internal run-log key only; it is no longer sent to Linnworks.</summary>
     public string Reference { get; set; } = "";
     public Guid? PurchaseId { get; set; }
+    /// <summary>The PO number Linnworks generated (ExternalInvoiceNumber read back after create).</summary>
+    public string? PurchaseOrderNumber { get; set; }
+    public Guid? SupplierId { get; set; }
+    public string? SupplierName { get; set; }
+    public List<Guid> StockItemIds { get; set; } = new();
+    public List<string> Skus { get; set; } = new();
     public string Status { get; set; } = "Pending";
     public string? Error { get; set; }
 }
