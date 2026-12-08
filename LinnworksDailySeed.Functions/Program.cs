@@ -3,6 +3,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 var host = new HostBuilder()
     .ConfigureFunctionsWorkerDefaults()
@@ -22,6 +23,24 @@ var host = new HostBuilder()
 
         services.AddBlobRunLogStore(storageConnection);
         services.AddLinnworksDailySeed(context.Configuration);
+    })
+    // Must come after ConfigureServices: the Application Insights rule it removes is added there.
+    .ConfigureLogging(logging =>
+    {
+        // The Application Insights provider ships a rule that drops everything below Warning, which would
+        // hide the seed's progress lines (PO numbers, order counts). Remove it so Information reaches App Insights.
+        logging.Services.Configure<LoggerFilterOptions>(options =>
+        {
+            var defaultRule = options.Rules.FirstOrDefault(rule => rule.ProviderName
+                == "Microsoft.Extensions.Logging.ApplicationInsights.ApplicationInsightsLoggerProvider");
+            if (defaultRule is not null)
+            {
+                options.Rules.Remove(defaultRule);
+            }
+        });
+
+        // IHttpClientFactory logs four Information lines per Linnworks call; keep those out of App Insights.
+        logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
     })
     .Build();
 

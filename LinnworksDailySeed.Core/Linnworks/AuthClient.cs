@@ -119,7 +119,9 @@ public sealed class AuthClient
             || !Guid.TryParse(_options.PermanentToken, out _))
         {
             throw new InvalidOperationException(
-                "Linnworks ApplicationId, ApplicationSecret, and PermanentToken must be valid GUIDs in appsettings.Local.json.");
+                "Linnworks ApplicationId, ApplicationSecret, and PermanentToken must be valid GUIDs. " +
+                "Set Linnworks:* in appsettings.Local.json (console host) or the Linnworks__ApplicationId, " +
+                "Linnworks__ApplicationSecret and Linnworks__PermanentToken app settings (Azure Function).");
         }
     }
 }

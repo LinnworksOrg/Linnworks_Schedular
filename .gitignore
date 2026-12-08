@@ -8,3 +8,4 @@ appsettings.Local.json
 *.user
 *.suo
 *.user
+/bash.exe.stackdump

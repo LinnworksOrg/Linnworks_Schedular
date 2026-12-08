@@ -111,7 +111,9 @@ public sealed class OrderWorkflow
         }
 
         rotation.CustomerIndex = customerIndex;
-        rotation.OrderItemIndex = orderItemIndex;
+        // Carry the SKU cursor forward so tomorrow's orders start where today's stopped. Payment method,
+        // postal service and subsource picks are offset from it too, so they rotate across days as well.
+        rotation.OrderItemIndex = pool.Position;
         _runLogStore.SaveRotation(rotation);
 
         for (var offset = 0; offset < pendingCreate.Count; offset += 20)
@@ -728,6 +730,9 @@ public sealed class OrderWorkflow
             _remaining = items.ToDictionary(i => i.StockItemId, i => Math.Max(0, i.Available));
             _index = startIndex;
         }
+
+        /// <summary>Cursor after the SKUs handed out so far; persisted as RotationState.OrderItemIndex.</summary>
+        public int Position => _index;
 
         public StockItem Take(int qty)
         {
