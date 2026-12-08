@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A data seeder, not a product. Every day it writes a fixed mix of test data (purchase orders, orders, cancels, refunds, returns) into a **real Linnworks account** over the public Linnworks API, so that SyncTools has fresh data to download. There is no local database and no mock layer: running the seed calls the live account named by the configured credentials.
 
-Target framework is `net8.0` across all three projects (the installed SDK is 10.x). There is no test project.
+Target framework is `net10.0` across all three projects; the Flex Consumption runtime in `infra/main.bicep` is `dotnet-isolated` 10.0 to match. There is no test project.
 
 ## Build and run
 
