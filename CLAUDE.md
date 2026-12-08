@@ -54,7 +54,7 @@ The console host and the Function keep separate run logs and separate `rotation.
 
 `_runLogStore.Save(run)` is called after every stage. That persistence *is* the resume mechanism.
 
-`RunLogDirectory` is resolved against `AppContext.BaseDirectory`, not the project folder, so a `dotnet run` writes to `LinnworksDailySeed/bin/Debug/net8.0/runs/` — look there, not next to the .csproj.
+`RunLogDirectory` is resolved against `AppContext.BaseDirectory`, not the project folder, so a `dotnet run` writes to `LinnworksDailySeed/bin/Debug/net10.0/runs/` — look there, not next to the .csproj. Changing `TargetFramework` moves this folder, so copy `runs/` (including `rotation.json`) across or the rotation cursors restart.
 
 **The exit code lies.** `DailySeedWorker` sets `Environment.ExitCode = 1` on failure, but a failed `dotnet run -- --once` has still been observed exiting 0. Do not trust the exit status in a script or cron wrapper; check `Status` in the run-log JSON, or grep the log for `One-shot seed run failed`.
 
