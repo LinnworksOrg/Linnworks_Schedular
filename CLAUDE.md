@@ -29,7 +29,9 @@ Before the first run, copy the gitignored secrets files from their examples:
 `LinnworksDailySeed.Functions/local.settings.json.example` → `local.settings.json`.
 `AuthClient` rejects anything that is not three valid GUIDs.
 
-Deployment (Flex Consumption) is `infra/main.bicep` + `main.bicepparam`; secrets are passed as deploy-time parameters, never committed. See README.md for the `az`/`func azure functionapp publish` sequence.
+Deployment (Flex Consumption) is `infra/main.bicep` + `main.bicepparam`; secrets are passed as deploy-time parameters (or env vars read by the `.bicepparam`), never committed. See README.md for the `az`/`func azure functionapp publish` sequence. On Flex Consumption do not add `FUNCTIONS_EXTENSION_VERSION`, `FUNCTIONS_WORKER_RUNTIME`, `WEBSITE_TIME_ZONE` or `TZ` app settings: the runtime comes from `functionAppConfig.runtime`, and timers on Linux Flex always evaluate the cron in UTC (which `SeedSchedule` already assumes). `AzureWebJobsStorage` must be a full connection string, because `BlobRunLogStore` is built from it.
+
+The console host and the Function keep separate run logs and separate `rotation.json`, so running both on the same IST day seeds the account twice and repeats PO numbers. Use one or the other per day.
 
 ## Architecture
 
@@ -60,7 +62,8 @@ Deployment (Flex Consumption) is `infra/main.bicep` + `main.bicepparam`; secrets
 
 There is no transaction and no cleanup. Re-entrancy comes entirely from stable Linnworks references plus the run log:
 
-- Every artefact gets reference `{ReferencePrefix}-{ScenarioId}-{NN}`, where `ReferencePrefix` is `AUTO-yyyyMMdd` (or `AUTO-yyyyMMdd-F{HHmmss}` under `--force`). **Purchase orders are the exception on the Linnworks side:** the reference is only the run-log key; `ExternalInvoiceNumber`/`SupplierReferenceNumber` are sent blank so Linnworks assigns its own PO number, which is read back via `Get_PurchaseOrder` and stored as `PurchaseOrderNumber` on the run-log item.
+- Every artefact gets reference `{ReferencePrefix}-{ScenarioId}-{NN}`, where `ReferencePrefix` is `AUTO-yyyyMMdd` (or `AUTO-yyyyMMdd-F{HHmmss}` under `--force`). **Purchase orders are the exception on the Linnworks side:** the reference is only the run-log key. Linnworks does not number API-created POs, so the seeder sends its own short number as `ExternalInvoiceNumber` (`PO` + `yyMMdd` + a 2-digit daily sequence kept in `rotation.json`, e.g. `PO26120101`), reads it back via `Get_PurchaseOrder`, fails the PO if it was not saved, and stores it as `PurchaseOrderNumber` on the run-log item. `SupplierReferenceNumber` is sent blank.
+- A PO that an earlier attempt created but did not finish is resumed from its Linnworks status (`OPEN` → deliver; already `DELIVERED`/`PARTIAL` → record as done) instead of being created again. Only when it cannot be resumed is a replacement created, and the earlier PO is named in a warning for manual clean-up.
 - PO suppliers and SKUs are walked in GUID order (not name/SKU order) by `PurchaseOrderWorkflow.PurchasePicker`, which skips any supplier or SKU already used by a PO earlier in the same run while unused ones remain.
 - Each workflow looks up its run-log item by that reference and **skips anything already complete** (`OrderId` set, PO `Delivered`/`Partial`, refund `Actioned`, return `Booked`).
 - `Status == "Completed"` means the whole day is skipped. `Status == "Failed"` is cleared back to `InProgress` so the next timer fire resumes mid-day against the same references.
@@ -73,7 +76,7 @@ There is no transaction and no cleanup. Re-entrancy comes entirely from stable L
 
 ### Linnworks API access
 
-`AuthClient` exchanges ApplicationId/Secret/PermanentToken at `Auth/AuthorizeByApplication` for a `(Token, Server)` pair, cached 15 minutes behind a `SemaphoreSlim`. `LinnworksClient` is the only caller: it builds the per-account URL from the returned `Server`, and `SendWithAuthRetryAsync` re-authorizes once and retries on 401/403. Failures throw `LinnworksHttpException` carrying the endpoint and raw response body.
+`AuthClient` exchanges ApplicationId/Secret/PermanentToken at `Auth/AuthorizeByApplication` for a `(Token, Server)` pair, cached 15 minutes behind a `SemaphoreSlim`. `LinnworksClient` is the only caller: it builds the per-account URL from the returned `Server`, and `SendWithAuthRetryAsync` re-authorizes once and retries on 401/403, and waits out a 429 (Retry-After, max 60 s) up to 3 times. Nothing else is retried: a 5xx or dropped connection may already have applied a write, so a retry could duplicate an order or PO. Failures throw `LinnworksHttpException` carrying the endpoint and raw response body.
 
 The API is inconsistent, and the client mirrors that rather than normalizing it: some endpoints are `application/x-www-form-urlencoded` with a **JSON-serialized value inside a form field** (`createParameters=`, `addItemParameter=`), others take plain JSON bodies, others are GETs with query strings. When adding an endpoint, copy the shape of the neighbouring method for that controller instead of guessing. `WriteJsonOptions` deliberately uses `PropertyNamingPolicy = null` because Linnworks expects the exact casing of the model property names.
 

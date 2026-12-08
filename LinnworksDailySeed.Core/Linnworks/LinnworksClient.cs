@@ -385,7 +385,7 @@ public sealed class LinnworksClient
             var responseBodyLocal = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                throw new LinnworksHttpException(response.StatusCode, extension, responseBodyLocal);
+                throw new LinnworksHttpException(response.StatusCode, extension, responseBodyLocal, RetryAfterOf(response));
             }
 
             return responseBodyLocal;
@@ -434,7 +434,7 @@ public sealed class LinnworksClient
             var responseBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                throw new LinnworksHttpException(response.StatusCode, extension, responseBody);
+                throw new LinnworksHttpException(response.StatusCode, extension, responseBody, RetryAfterOf(response));
             }
 
             return responseBody;
@@ -460,7 +460,7 @@ public sealed class LinnworksClient
             var responseBodyLocal = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                throw new LinnworksHttpException(response.StatusCode, extension, responseBodyLocal);
+                throw new LinnworksHttpException(response.StatusCode, extension, responseBodyLocal, RetryAfterOf(response));
             }
 
             return responseBodyLocal;
@@ -486,7 +486,7 @@ public sealed class LinnworksClient
             var responseBodyLocal = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                throw new LinnworksHttpException(response.StatusCode, extension, responseBodyLocal);
+                throw new LinnworksHttpException(response.StatusCode, extension, responseBodyLocal, RetryAfterOf(response));
             }
 
             return responseBodyLocal;
@@ -496,7 +496,64 @@ public sealed class LinnworksClient
             ?? throw new InvalidOperationException($"Failed to deserialize response for {extension}.");
     }
 
+    private const int MaxRateLimitRetries = 3;
+    private static readonly TimeSpan MaxRateLimitDelay = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Sends with the cached session, re-authorizing once on 401/403. A 429 (rate limited) is retried up to
+    /// <see cref="MaxRateLimitRetries"/> times after the server's Retry-After (or a short backoff): a 429 means
+    /// the request was refused, not applied, so retrying cannot duplicate a write. Nothing else is retried here,
+    /// because a 5xx or a dropped connection may already have created the order or PO.
+    /// </summary>
     private async Task<string> SendWithAuthRetryAsync(
+        Func<string, string, CancellationToken, Task<string>> send,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await SendWithSessionAsync(send, cancellationToken).ConfigureAwait(false);
+            }
+            catch (LinnworksHttpException ex) when (
+                ex.StatusCode == HttpStatusCode.TooManyRequests && attempt < MaxRateLimitRetries)
+            {
+                var delay = ex.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero
+                    ? retryAfter
+                    : TimeSpan.FromSeconds(15 * (attempt + 1));
+                if (delay > MaxRateLimitDelay)
+                {
+                    delay = MaxRateLimitDelay;
+                }
+
+                _logger.LogWarning(
+                    "Linnworks rate limit on {Extension}. Retrying in {Delay} ({Attempt}/{Max}).",
+                    ex.Extension,
+                    delay,
+                    attempt + 1,
+                    MaxRateLimitRetries);
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static TimeSpan? RetryAfterOf(HttpResponseMessage response)
+    {
+        var header = response.Headers.RetryAfter;
+        if (header?.Delta is { } delta)
+        {
+            return delta;
+        }
+
+        if (header?.Date is { } date)
+        {
+            return date - DateTimeOffset.UtcNow;
+        }
+
+        return null;
+    }
+
+    private async Task<string> SendWithSessionAsync(
         Func<string, string, CancellationToken, Task<string>> send,
         CancellationToken cancellationToken)
     {
@@ -532,13 +589,21 @@ public sealed class LinnworksClient
 
 public sealed class LinnworksHttpException : Exception
 {
-    public LinnworksHttpException(HttpStatusCode statusCode, string extension, string responseBody)
+    public LinnworksHttpException(
+        HttpStatusCode statusCode,
+        string extension,
+        string responseBody,
+        TimeSpan? retryAfter = null)
         : base($"{extension} failed ({(int)statusCode}): {responseBody}")
     {
         StatusCode = statusCode;
         Extension = extension;
         ResponseBody = responseBody;
+        RetryAfter = retryAfter;
     }
+
+    /// <summary>The server's Retry-After, when it sent one (used for 429 backoff).</summary>
+    public TimeSpan? RetryAfter { get; }
 
     public HttpStatusCode StatusCode { get; }
     public string Extension { get; }

@@ -21,17 +21,30 @@ public sealed class ReturnWorkflow
         Guid locationId,
         CancellationToken cancellationToken)
     {
+        // Orders already refunded by a refund scenario (RFD-*) are not returned. The RET-RETURN-REFUND refunds
+        // this workflow records itself are left out of that set: counting them would make a resumed run treat its
+        // own earlier returns as refunded orders and go looking for new ones.
+        var refundScenarioIds = DailyScenarioPlan.Refunds
+            .Select(s => s.ScenarioId)
+            .ToHashSet(StringComparer.Ordinal);
         var refunded = run.Refunds
-            .Where(r => r.Actioned)
+            .Where(r => r.Actioned && refundScenarioIds.Contains(r.ScenarioId))
             .Select(r => r.OrderReference)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         foreach (var spec in DailyScenarioPlan.Returns)
         {
+            // Orders an earlier attempt already picked for this scenario come first, so a resume finishes
+            // those returns instead of booking extra ones on other orders.
+            var chosen = run.Returns
+                .Where(r => r.ScenarioId == spec.ScenarioId)
+                .Select(r => r.OrderReference)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var candidates = run.Orders
                 .Where(o => o.ScenarioId == spec.SourceScenarioId && o.Processed && o.OrderId.HasValue)
                 .Where(o => !refunded.Contains(o.Reference))
-                .OrderBy(o => o.Reference)
+                .OrderByDescending(o => chosen.Contains(o.Reference))
+                .ThenBy(o => o.Reference)
                 .Take(spec.Count)
                 .ToList();
             if (candidates.Count < spec.Count)

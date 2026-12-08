@@ -7,17 +7,21 @@ param namePrefix string = 'lwseed'
 @description('Cron for the daily seed timer (UTC). Default is 09:00-12:00 IST.')
 param seedSchedule string = '0 30 3-6 * * *'
 
-@description('Linnworks System Integration application id')
+// No defaults: a deployment without real Linnworks credentials fails here instead of at the first timer fire.
+@description('Linnworks System Integration application id (GUID)')
 @secure()
-param linnworksApplicationId string = ''
+@minLength(32)
+param linnworksApplicationId string
 
-@description('Linnworks System Integration application secret')
+@description('Linnworks System Integration application secret (GUID)')
 @secure()
-param linnworksApplicationSecret string = ''
+@minLength(32)
+param linnworksApplicationSecret string
 
-@description('Linnworks permanent token')
+@description('Linnworks permanent token (GUID)')
 @secure()
-param linnworksPermanentToken string = ''
+@minLength(32)
+param linnworksPermanentToken string
 
 @description('Flex Consumption instance memory in MB')
 @allowed([512, 2048, 4096])
@@ -172,8 +176,9 @@ resource functionAppSettings 'Microsoft.Web/sites/config@2024-04-01' = {
   name: 'appsettings'
   properties: {
     // Connection string keeps BlobRunLogStore and local Azurite-compatible code paths simple.
+    // Flex Consumption sets the runtime from functionAppConfig.runtime; FUNCTIONS_EXTENSION_VERSION and
+    // FUNCTIONS_WORKER_RUNTIME are not supported as app settings on this plan, so they are not set here.
     AzureWebJobsStorage: 'DefaultEndpointsProtocol=https;AccountName=${storage.name};EndpointSuffix=${environment().suffixes.storage};AccountKey=${storage.listKeys().keys[0].value}'
-    FUNCTIONS_EXTENSION_VERSION: '~4'
     APPLICATIONINSIGHTS_CONNECTION_STRING: applicationInsights.properties.ConnectionString
     SeedSchedule: seedSchedule
     Seed__TimeZone: 'India Standard Time'

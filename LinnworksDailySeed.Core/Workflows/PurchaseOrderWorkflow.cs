@@ -95,6 +95,12 @@ public sealed class PurchaseOrderWorkflow
         PurchasePicker picker,
         CancellationToken cancellationToken)
     {
+        if (existing.PurchaseId is { } previousId
+            && await TryResumeAsync(previousId, catalog, spec, existing, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
         var supplierIndex = rotation.SupplierIndex;
         var itemIndex = rotation.PurchaseItemIndex;
         Supplier supplier;
@@ -221,6 +227,111 @@ public sealed class PurchaseOrderWorkflow
             },
             cancellationToken).ConfigureAwait(false);
 
+        await DeliverAsync(spec, purchaseId, added, lines, existing, poLabel, cancellationToken)
+            .ConfigureAwait(false);
+
+        existing.Error = null;
+        _logger.LogInformation(
+            "Finished {Scenario} PO {PoNumber} ({Key}, {PurchaseId}) supplier={Supplier} status={Status}",
+            spec.ScenarioId,
+            poLabel,
+            existing.Reference,
+            purchaseId,
+            supplier.SupplierName,
+            existing.Status);
+    }
+
+    /// <summary>
+    /// An earlier attempt already created this PO in Linnworks but did not finish it (for example the delivery
+    /// call failed). Continue that PO from its current status rather than creating a second one, which would leave
+    /// the first behind as an undelivered PO and spend another PO number. Returns false when the PO cannot be
+    /// resumed safely; the caller then creates a replacement and the earlier PO is named in a warning.
+    /// </summary>
+    private async Task<bool> TryResumeAsync(
+        Guid purchaseId,
+        ResolvedCatalog catalog,
+        PurchaseScenarioSpec spec,
+        PurchaseOrderRunItem existing,
+        CancellationToken cancellationToken)
+    {
+        PurchaseOrderResponse? po;
+        try
+        {
+            po = await _client.GetPurchaseOrderAsync(purchaseId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (LinnworksHttpException ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Could not read the earlier PO {PurchaseId} for {Key}; creating a replacement.",
+                purchaseId,
+                existing.Reference);
+            return false;
+        }
+
+        var header = po?.PurchaseOrderHeader;
+        var status = header?.Status?.Trim().ToUpperInvariant();
+        var savedNumber = header?.ExternalInvoiceNumber?.Trim();
+
+        // Only adopt a PO that carries the number this run assigned. A mismatch means the create step's
+        // read-back already rejected it, so it must not be counted as this scenario's PO.
+        var numberMatches = !string.IsNullOrWhiteSpace(existing.PurchaseOrderNumber)
+                            && string.Equals(savedNumber, existing.PurchaseOrderNumber, StringComparison.OrdinalIgnoreCase);
+        if (po is not null && header is not null && numberMatches)
+        {
+            var poLabel = existing.PurchaseOrderNumber!;
+            if ((status == "DELIVERED" && !spec.Partial) || (status == "PARTIAL" && spec.Partial))
+            {
+                existing.Status = spec.Partial ? "Partial" : "Delivered";
+                existing.Error = null;
+                _logger.LogInformation(
+                    "PO {PoNumber} ({Key}) was already {Status} in Linnworks; recording it as done.",
+                    poLabel,
+                    existing.Reference,
+                    status);
+                return true;
+            }
+
+            var added = po.PurchaseOrderItem.Where(i => i.pkPurchaseItemId != Guid.Empty).ToList();
+            var expected = existing.StockItemIds;
+            var allLinesPresent = expected.Count > 0
+                                  && added.Count == expected.Count
+                                  && expected.All(id => added.Any(l => l.fkStockItemId == id));
+            if (status == "OPEN" && allLinesPresent)
+            {
+                _logger.LogInformation(
+                    "Resuming PO {PoNumber} ({Key}, {PurchaseId}) from OPEN; delivering it now.",
+                    poLabel,
+                    existing.Reference,
+                    purchaseId);
+                var lines = catalog.Items.Where(i => expected.Contains(i.StockItemId)).ToList();
+                await DeliverAsync(spec, purchaseId, added, lines, existing, poLabel, cancellationToken)
+                    .ConfigureAwait(false);
+                existing.Error = null;
+                return true;
+            }
+        }
+
+        _logger.LogWarning(
+            "Earlier PO {PurchaseId} for {Key} (number '{SavedNumber}', status {Status}) cannot be resumed; " +
+            "creating a replacement. Delete or close the earlier PO in Linnworks.",
+            purchaseId,
+            existing.Reference,
+            savedNumber ?? "(none)",
+            status ?? "(unknown)");
+        return false;
+    }
+
+    /// <summary>Takes an OPEN purchase order to its scenario's end state and records the stock it adds.</summary>
+    private async Task DeliverAsync(
+        PurchaseScenarioSpec spec,
+        Guid purchaseId,
+        IReadOnlyList<PurchaseOrderItem> added,
+        IReadOnlyList<StockItem> lines,
+        PurchaseOrderRunItem existing,
+        string poLabel,
+        CancellationToken cancellationToken)
+    {
         if (spec.Partial)
         {
             var deliver = Math.Min(spec.DeliverQuantity, spec.Quantity);
@@ -250,28 +361,17 @@ public sealed class PurchaseOrderWorkflow
             }
 
             existing.Status = "Partial";
+            return;
         }
-        else
+
+        await DeliverAllAsync(purchaseId, added, spec.Quantity, poLabel, cancellationToken)
+            .ConfigureAwait(false);
+        foreach (var stockItem in lines)
         {
-            await DeliverAllAsync(purchaseId, added, spec.Quantity, poLabel, cancellationToken)
-                .ConfigureAwait(false);
-            foreach (var stockItem in lines)
-            {
-                stockItem.Available += spec.Quantity;
-            }
-
-            existing.Status = "Delivered";
+            stockItem.Available += spec.Quantity;
         }
 
-        existing.Error = null;
-        _logger.LogInformation(
-            "Finished {Scenario} PO {PoNumber} ({Key}, {PurchaseId}) supplier={Supplier} status={Status}",
-            spec.ScenarioId,
-            poLabel,
-            existing.Reference,
-            purchaseId,
-            supplier.SupplierName,
-            existing.Status);
+        existing.Status = "Delivered";
     }
 
     private async Task DeliverAllAsync(
